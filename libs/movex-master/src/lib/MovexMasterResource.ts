@@ -18,8 +18,9 @@ import {
   computeCheckedState,
   objectKeys,
   MovexMasterContext,
+  globalLogsy,
 } from 'movex-core-util';
-import { AsyncOk, AsyncResult } from 'ts-async-results';
+import { AsyncErr, AsyncOk } from 'ts-async-results';
 import type { MovexStatePatch, MovexStore, MovexStoreItem } from 'movex-store';
 import {
   applyMovexStatePatches,
@@ -27,6 +28,18 @@ import {
   getUuid,
   parseMasterAction,
 } from './util';
+
+const logsy = globalLogsy.withNamespace('[MovexMasterResource]');
+
+// Optional reducer hooks can throw while serving reads as well as actions.
+function guardComputation<T>(compute: () => T) {
+  try {
+    return new AsyncOk(compute());
+  } catch (error) {
+    logsy.error('Reducer computation failed', { error });
+    return new AsyncErr('ReducerExecutionFailed' as const);
+  }
+}
 
 /**
  * This Class works with a Resource Type (not Resource Identifier),
@@ -119,7 +132,9 @@ export class MovexMasterResource<
     // Sometime the state could have it's own id but not always and it should be given or not? :/
     return this.getStoreItem(rid)
       .map((r) => r.state)
-      .map((s) => this.applyStateTransformer(s, masterContext));
+      .flatMap((s) =>
+        guardComputation(() => this.applyStateTransformer(s, masterContext))
+      );
   }
 
   /**
@@ -151,18 +166,11 @@ export class MovexMasterResource<
     clientId: MovexClient['id'],
     masterContext: MovexMasterContext
   ) {
-    return this.store.get(rid, clientId).map((item) => ({
-      ...item,
-      state: this.computeClientState(clientId, item, masterContext),
-    }));
-  }
-
-  private getStateBySubscriberId<TResourceType extends GenericResourceType>(
-    rid: ResourceIdentifier<TResourceType>,
-    masterContext: MovexMasterContext
-  ) {
-    return this.getStoreItem(rid).map((item) =>
-      this.computeStateForItemSubscribers(item, masterContext)
+    return this.store.get(rid, clientId).flatMap((item) =>
+      guardComputation(() => ({
+        ...item,
+        state: this.computeClientState(clientId, item, masterContext),
+      }))
     );
   }
 
@@ -239,11 +247,15 @@ export class MovexMasterResource<
       peerActions: PeerActions;
     };
 
-    return this.getStoreItem(rid).flatMap<ResponsePayload, unknown>(
-      (resource) => {
+    // Stage the reducer, its optional hooks and the response in the store's
+    // update callback. If a computation throws, no intermediate public state
+    // or private patch is committed. The memory store releases its lock on
+    // both success and failure.
+    let response: ResponsePayload;
+    return this.store
+      .update(rid, (resource) => {
         const prevState = resource.state[0];
 
-        // Public Action Path
         if (isAction(actionOrActionTuple)) {
           const publicAction = invoke(() => {
             if (isMasterAction(actionOrActionTuple)) {
@@ -255,219 +267,143 @@ export class MovexMasterResource<
                 ) as TAction,
               };
             }
-
             return { action: actionOrActionTuple };
           });
-
-          // console.log('[applyActionAndStateTransformer]', {rid, clientId, actionOrActionTuple, masterContext})
-
-          return (
-            this.store
-              .updateState(rid, this.reducer(prevState, publicAction.action))
-              // Apply the state transformer. TODO: why wanst this there from the getgo?
-              .map((item) => ({
-                ...item,
-                state: this.applyStateTransformer(item.state, masterContext),
-              }))
-              .map((nextPublicState): ResponsePayload => {
-                return {
-                  nextPublic: {
-                    checksum: nextPublicState.state[1],
-                    action: publicAction.action,
-                    wasMasterAction: publicAction.wasMasterAction,
-                  },
-                  peerActions: {
-                    type: 'forwardable',
-                    byClientId: objectKeys(resource.subscribers).reduce(
-                      (prev, nextClientId) => {
-                        // Exclude the sender
-                        if (nextClientId === clientId) {
-                          return prev;
-                        }
-
-                        return {
-                          ...prev,
-                          [nextClientId]: {
-                            checksum: nextPublicState.state[1],
-                            action: publicAction.action,
-                          },
-                        };
+          // Preserve updateState's shallow merge semantics.
+          const state = computeCheckedState({
+            ...prevState,
+            ...this.reducer(prevState, publicAction.action),
+          });
+          const transformed = this.applyStateTransformer(state, masterContext);
+          response = {
+            nextPublic: {
+              checksum: transformed[1],
+              action: publicAction.action,
+              wasMasterAction: publicAction.wasMasterAction,
+            },
+            peerActions: {
+              type: 'forwardable',
+              byClientId: objectKeys(resource.subscribers).reduce(
+                (prev, nextClientId) =>
+                  nextClientId === clientId
+                    ? prev
+                    : {
+                        ...prev,
+                        [nextClientId]: {
+                          checksum: transformed[1],
+                          action: publicAction.action,
+                        },
                       },
-                      {} as ForwardablePeerActions['byClientId']
-                    ),
-                  },
-                };
-              })
-          );
+                {} as ForwardablePeerActions['byClientId']
+              ),
+            },
+          };
+          return { ...resource, state };
         }
 
         const [privateAction, publicAction] = actionOrActionTuple;
-        const nextPrivateState = this.reducer(prevState, privateAction);
-        const privatePatch = getMovexStatePatch(prevState, nextPrivateState);
-
-        // TODO: August 30 - Test that the $stateTransfomer gets applied correctly to private actions as well
-        return (
-          this.store
-            // Apply the Private Action
-            .addPrivatePatch(rid, clientId, {
-              action: privateAction,
-              patch: privatePatch,
-            })
-
-            .flatMap((itemWithLatestPatch) =>
-              AsyncResult.all(
-                new AsyncOk(itemWithLatestPatch),
-
-                this.getClientSpecificState(rid, clientId, masterContext),
-
-                // Apply the Public Action
-                // *Note The Public Action needs to get applied after the private one!
-                //  otherwise the resulted private patch will be based off of the next public state
-                //  instead of the prev (private) one.
-                this.store
-                  .updateState(rid, this.reducer(prevState, publicAction))
-                  .map((s) => s.state)
-              )
-            )
-            .flatMap(([nextItem, nextPrivateState, nextPublicState]) =>
-              AsyncResult.all(
-                new AsyncOk(nextItem),
-                new AsyncOk(nextPrivateState),
-                new AsyncOk(nextPublicState),
-
-                // Need to get this after the public state updates
-                this.getStateBySubscriberId(rid, masterContext)
-              )
-            )
-            // Reconciliation Step
-            .flatMap<ResponsePayload, unknown>(
-              ([
-                nextItem,
-                nextPrivateState,
-                nextPublicState,
-                stateBySubscribersId,
-              ]) => {
-                if (this.reducer.$canReconcileState?.(nextPublicState[0])) {
-                  const prevPatchesByClientId = nextItem.patches || {};
-
-                  const allPatches = Object.values(
-                    prevPatchesByClientId
-                  ).reduce(
-                    (prev, next) => [...prev, ...next],
-                    [] as MovexStatePatch<TState>[]
-                  );
-
-                  // Merge all the private patches into the public state
-                  const mergedState = this.mergeStatePatches(
-                    nextPublicState[0],
-                    allPatches
-                  );
-
-                  // Run it once more through the reducer with the given private action
-                  // In order to calculate any derived state. If no state get calculated in
-                  //  this step, in theory it just returns the prev, but in some cases
-                  //  when a different field (such as "isWinner" or "status"), needs to get computed
-                  //  based on the fields modified by the private action is when it's needed!
-                  const reconciledState = this.reducer(
-                    mergedState,
-                    privateAction
-                  );
-
-                  return this.store
-                    .update(rid, {
-                      state: computeCheckedState(reconciledState),
-                      // Clear the patches from the Item
-                      patches: undefined,
-                    })
-                    .map((nextReconciledItemFromPublicState) => {
-                      const checkedReconciliatoryActionsByClientId = objectKeys(
-                        prevPatchesByClientId
-                      ).reduce((accum, nextClientId) => {
-                        const {
-                          [nextClientId]: _,
-                          ...peersPrevPatchesByClientId
-                        } = prevPatchesByClientId;
-
-                        const allPeersPatchesAsList = objectKeys(
-                          peersPrevPatchesByClientId
-                        ).reduce((prev, nextPeerId) => {
-                          return [
-                            ...prev,
-                            ...peersPrevPatchesByClientId[nextPeerId].map(
-                              (p) =>
-                                ({
-                                  ...p.action,
-                                  isPrivate: undefined, // make the action public
-                                } as ToPublicAction<TAction>)
-                            ),
-                          ];
-                        }, [] as ToPublicAction<TAction>[]);
-
-                        return {
-                          ...accum,
-                          [nextClientId]: {
-                            actions: allPeersPatchesAsList,
-                            finalChecksum:
-                              nextReconciledItemFromPublicState.state[1],
-                            // finalState: nextReconciledItemFromPublicState.state[0],
-                          },
-                        };
-                      }, {} as Record<MovexClient['id'], CheckedReconciliatoryActions<TAction>>);
-
-                      return {
-                        nextPublic: {
-                          checksum: nextReconciledItemFromPublicState.state[1],
-                          action: publicAction,
-                        },
-                        nextPrivate: {
-                          checksum: nextReconciledItemFromPublicState.state[1],
-                          action: privateAction,
-                        },
-                        peerActions: {
-                          type: 'reconcilable',
-                          byClientId: checkedReconciliatoryActionsByClientId,
-                        } as ReconcilablePeerActions,
-                      } satisfies ResponsePayload;
-                    });
-                }
-
-                const nexForwardableActionsByClientId = objectKeys(
-                  stateBySubscribersId
-                ).reduce((prev, nextClientId) => {
-                  // Exclude the sender
-                  if (nextClientId === clientId) {
-                    return prev;
-                  }
-
-                  return {
-                    ...prev,
-                    [nextClientId]: {
-                      action: publicAction,
-                      checksum: stateBySubscribersId[nextClientId][1],
-                      _state: stateBySubscribersId[nextClientId][0],
-                    },
-                  };
-                }, {} as ForwardablePeerActions['byClientId']);
-
-                return new AsyncOk({
-                  nextPublic: {
-                    checksum: nextPublicState[1],
-                    action: publicAction,
-                  },
-                  nextPrivate: {
-                    checksum: nextPrivateState[1],
-                    action: privateAction,
-                  },
-                  peerActions: {
-                    type: 'forwardable',
-                    byClientId: nexForwardableActionsByClientId,
-                  },
-                } as const);
-              }
-            )
+        const privatePatch = getMovexStatePatch(
+          prevState,
+          this.reducer(prevState, privateAction)
         );
-      }
-    );
+        const nextItem = {
+          ...resource,
+          patches: {
+            ...resource.patches,
+            [clientId]: [
+              ...(resource.patches?.[clientId] || []),
+              { action: privateAction, patch: privatePatch },
+            ],
+          },
+        };
+
+        // Compute the sender's private view before the public update, as before.
+        const nextPrivateState = this.computeClientState(
+          clientId,
+          nextItem,
+          masterContext
+        );
+        const nextPublicState = computeCheckedState({
+          ...prevState,
+          ...this.reducer(prevState, publicAction),
+        });
+        const updatedItem = { ...nextItem, state: nextPublicState };
+        const stateBySubscribersId = this.computeStateForItemSubscribers(
+          updatedItem,
+          masterContext
+        );
+
+        if (this.reducer.$canReconcileState?.(nextPublicState[0])) {
+          const prevPatchesByClientId = nextItem.patches;
+          const allPatches = Object.values(prevPatchesByClientId).reduce(
+            (prev, next) => [...prev, ...next],
+            [] as MovexStatePatch<TState>[]
+          );
+          const mergedState = this.mergeStatePatches(
+            nextPublicState[0],
+            allPatches
+          );
+          const state = computeCheckedState(
+            this.reducer(mergedState, privateAction)
+          );
+          const checkedReconciliatoryActionsByClientId = objectKeys(
+            prevPatchesByClientId
+          ).reduce((accum, nextClientId) => {
+            const { [nextClientId]: _, ...peersPrevPatchesByClientId } =
+              prevPatchesByClientId;
+            const actions = objectKeys(peersPrevPatchesByClientId).reduce(
+              (prev, nextPeerId) => [
+                ...prev,
+                ...peersPrevPatchesByClientId[nextPeerId].map(
+                  (p) =>
+                    ({
+                      ...p.action,
+                      isPrivate: undefined,
+                    } as ToPublicAction<TAction>)
+                ),
+              ],
+              [] as ToPublicAction<TAction>[]
+            );
+            return {
+              ...accum,
+              [nextClientId]: { actions, finalChecksum: state[1] },
+            };
+          }, {} as ReconcilablePeerActions['byClientId']);
+          response = {
+            nextPublic: { checksum: state[1], action: publicAction },
+            nextPrivate: { checksum: state[1], action: privateAction },
+            peerActions: {
+              type: 'reconcilable',
+              byClientId: checkedReconciliatoryActionsByClientId,
+            },
+          };
+          return { ...updatedItem, state, patches: undefined };
+        }
+
+        response = {
+          nextPublic: { checksum: nextPublicState[1], action: publicAction },
+          nextPrivate: { checksum: nextPrivateState[1], action: privateAction },
+          peerActions: {
+            type: 'forwardable',
+            byClientId: objectKeys(stateBySubscribersId).reduce(
+              (prev, nextClientId) =>
+                nextClientId === clientId
+                  ? prev
+                  : {
+                      ...prev,
+                      [nextClientId]: {
+                        action: publicAction,
+                        checksum: stateBySubscribersId[nextClientId][1],
+                        _state: stateBySubscribersId[nextClientId][0],
+                      },
+                    },
+              {} as ForwardablePeerActions['byClientId']
+            ),
+          },
+        };
+        return updatedItem;
+      })
+      .map(() => response);
   }
 
   // TODO: The ResourceType could be generic, or given in the Class Generic

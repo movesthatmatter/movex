@@ -24,3 +24,21 @@ A resource can be anything from a room, a game, a chat box, to any portion of yo
 
 For example your UI can display a Game of Chess inside a Room Page. The Room Resource contains all sort of items such as a chatbox, a leaderboard, video chat, etc., while the Game only contains the state of the game and the players.
 There is a requirement that only the Clients that have the right password can enter the Room, see the Game and have access to the chatbox and videochat, but the game will be "broadcasted" to "spectators" outside of the room as well. This is a fair requirement for a chess tournament actually, and thus there needs to be a distinction between the Game Resource and the Room Resource because each one of them has its own set of subscribers.
+
+### Handling dispatch failures
+
+Reducers and optional reducer hooks must stay pure (including not mutating their inputs). If a local reducer throws during dispatch, Movex reports a failure without sending the action. If the master rejects an action, Movex requests the authoritative state to recover from its optimistic update. A failing reducer or reconciliation/transform hook does not commit a partial state update in the built-in memory store.
+
+Subscribe to errors on a bound resource:
+
+```ts
+const unsubscribe = counter.onDispatchError(({ phase, code }) => {
+  // Display a user-friendly message or offer a retry.
+  console.warn(phase, code);
+});
+
+// Unsubscribe when the component or resource is no longer needed.
+unsubscribe();
+```
+
+The master returns the stable code `ActionDispatchFailed` rather than sending the underlying exception to clients. `LocalReducerFailed` identifies a local dispatch failure, and `ReducerExecutionFailed` or `StateSyncFailed` indicates a problem applying or restoring synchronized state. Errors do not automatically retry the rejected action.

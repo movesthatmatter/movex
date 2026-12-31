@@ -6,6 +6,7 @@ import {
   computeCheckedState,
 } from 'movex-core-util';
 import { PromiseDelegate } from 'promise-delegate';
+import { Err } from 'ts-results';
 import { Pubsy } from 'ts-pubsy';
 import type {
   ResourceIdentifier,
@@ -267,8 +268,8 @@ export class MemoryMovexStore<
     return new AsyncResultWrapper(async () => {
       const unlock = await this.createLock(toResourceIdentifierStr(rid));
 
-      return (
-        this.getWithoutLock(rid)
+      try {
+        return await this.getWithoutLock(rid)
           .map((prev) => {
             const nextGivenItem =
               typeof getNext === 'function' ? getNext(prev) : getNext;
@@ -293,21 +294,28 @@ export class MemoryMovexStore<
 
             return nextItem;
           })
-          // Unlock it
-          .map(AsyncResult.passThrough(unlock))
-          .mapErr(AsyncResult.passThrough(unlock))
-          // And publish the onUpdated
-          .map(
-            AsyncResult.passThrough((r) => {
-              this.pubsy.publish('onUpdated', r);
-            })
-          )
+          .resolve();
+      } catch (error) {
+        // A throwing update callback must not strand the resource lock.
+        return new Err({
+          type: 'MovexStoreError' as const,
+          reason: 'GenericError' as const,
+          content: error,
+        });
+      } finally {
+        unlock();
+      }
+    })
+      .map(
+        AsyncResult.passThrough((r) => {
+          this.pubsy.publish('onUpdated', r);
+        })
+      )
+      .mapErr(
+        AsyncResult.passThrough((error) => {
+          logsy.error('Update Error', { error, rid });
+        })
       );
-    }).mapErr(
-      AsyncResult.passThrough((error) => {
-        logsy.error('Update Error', { error, rid });
-      })
-    );
   }
 
   addPrivatePatch<TResourceType extends StringKeys<TResourcesMap>>(
