@@ -6,4 +6,7 @@ export * from './MovexFromDefintion';
 export * from './ConnectionToMaster';
 
 // Only export the type
-export { type MovexResourceObservable } from './MovexResourceObservable';
+export {
+  type MovexResourceObservable,
+  type DispatchError,
+} from './MovexResourceObservable';

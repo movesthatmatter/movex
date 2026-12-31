@@ -27,6 +27,10 @@ export class MovexBoundResource<
     publicAction: ToPublicAction<TAction>
   ) => this.observable.dispatchPrivate(privateAction, publicAction);
 
+  onDispatchError = (
+    ...args: Parameters<typeof this.observable.onDispatchError>
+  ) => this.observable.onDispatchError(...args);
+
   get state() {
     return this.observable.getUnwrappedState();
   }

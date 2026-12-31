@@ -34,6 +34,11 @@ import { PromiseDelegate } from 'promise-delegate';
 
 const logsy = globalLogsy.withNamespace('[MovexResourceObservable]');
 
+export type DispatchError = {
+  phase: 'local' | 'master' | 'sync';
+  code: string;
+};
+
 type ObservedItem<TState> = {
   subscribers: Record<MovexClient['id'], SanitizedMovexClient>;
   checkedState: CheckedState<TState>;
@@ -59,6 +64,7 @@ export class MovexResourceObservable<
 
   private pubsy = new Pubsy<{
     onDispatched: DispatchedEventPayload<CheckedState<TState>, TAction>;
+    onDispatchError: DispatchError;
   }>();
 
   private dispatcher: DispatchFn<TAction>;
@@ -118,7 +124,15 @@ export class MovexResourceObservable<
       }
 
       this.isSynchedPromiseDelegate.promise.then(() => {
-        dispatch(...args);
+        try {
+          dispatch(...args);
+        } catch (error) {
+          logsy.error('Local reducer failed', { error });
+          this.reportDispatchError({
+            phase: 'local',
+            code: 'LocalReducerFailed',
+          });
+        }
       });
     };
 
@@ -223,6 +237,15 @@ export class MovexResourceObservable<
     return this.pubsy.subscribe('onDispatched', fn);
   }
 
+  /** Observe rejected actions without exposing exception internals. */
+  onDispatchError(fn: (error: DispatchError) => void) {
+    return this.pubsy.subscribe('onDispatchError', fn);
+  }
+
+  reportDispatchError(error: DispatchError) {
+    this.pubsy.publish('onDispatchError', error);
+  }
+
   get() {
     return this.$item.get();
   }
@@ -244,7 +267,8 @@ export class MovexResourceObservable<
    */
   syncState(nextStateGetter: NextStateGetter<CheckedState<TState>>) {
     const res = this.updateCheckedState(nextStateGetter);
-    this.isSynchedPromiseDelegate.resolve();
+    if (!this.isSynchedPromiseDelegate.settled)
+      this.isSynchedPromiseDelegate.resolve();
 
     return res;
   }

@@ -104,23 +104,56 @@ export class MovexResource<
      *
      * @returns
      */
+    let resyncInProgress = false;
     const resyncLocalState = () => {
+      if (resyncInProgress) return;
+      resyncInProgress = true;
       // This is needed in order for all the dipatches in an unsynched state get postponed until sync is back
       resourceObservable.setUnsync();
 
       const prevCheckedState = resourceObservable.get().checkedState;
 
-      return syncLocalState().map((masterCheckedState) => {
-        // https://shorturl.at/hfKTI = https://github.com/movesthatmatter/movex/issues/8
-        logsy.warn('State Resynch-ed (See https://shorturl.at/hfKTI)', {
-          local: prevCheckedState,
-          master: masterCheckedState,
-          // TODO: Do we really need this?
-          // diff: deepObject.detailedDiff(prevCheckedState, masterCheckState),
-        });
+      void syncLocalState()
+        .map((masterCheckedState) => {
+          // https://shorturl.at/hfKTI = https://github.com/movesthatmatter/movex/issues/8
+          logsy.warn('State Resynch-ed (See https://shorturl.at/hfKTI)', {
+            local: prevCheckedState,
+            master: masterCheckedState,
+            // TODO: Do we really need this?
+            // diff: deepObject.detailedDiff(prevCheckedState, masterCheckState),
+          });
 
-        return masterCheckedState;
+          return masterCheckedState;
+        })
+        .resolve()
+        .then((result) => {
+          if (result.err) {
+            resourceObservable.reportDispatchError({
+              phase: 'sync',
+              code: 'StateSyncFailed',
+            });
+            logsy.error('State resync failed', { error: result.val });
+          }
+        })
+        .catch((error) => {
+          logsy.error('State resync failed', { error });
+          resourceObservable.reportDispatchError({
+            phase: 'sync',
+            code: 'StateSyncFailed',
+          });
+        })
+        .finally(() => {
+          resyncInProgress = false;
+        });
+    };
+
+    const onSyncError = (error: unknown) => {
+      logsy.error('Applying synchronized action failed', { error });
+      resourceObservable.reportDispatchError({
+        phase: 'sync',
+        code: 'ReducerExecutionFailed',
       });
+      resyncLocalState();
     };
 
     this.connectionToMasterResources
@@ -142,40 +175,44 @@ export class MovexResource<
       // p: CheckedReconciliatoryActions<A>
       p: Parameters<IOEvents<S, A, TResourceType>['onReconciliateActions']>[0]
     ) => {
-      const prevState = resourceObservable.getCheckedState();
+      try {
+        const prevState = resourceObservable.getCheckedState();
 
-      resourceObservable.applyMultipleActions(p.actions);
-      const nextState = resourceObservable.applyStateTransformer(
-        p.masterContext
-      );
+        resourceObservable.applyMultipleActions(p.actions);
+        const nextState = resourceObservable.applyStateTransformer(
+          p.masterContext
+        );
 
-      logsy.log('ReconciliatoryActions Received', {
-        ...p,
-        clientId: this.connectionToMaster.client.id,
-        nextState,
-        prevState,
-      });
-
-      if (nextState[1] !== p.finalChecksum) {
-        // When the checksums are different then re-sync.
-        // See https://github.com/movesthatmatter/movex/issues/8
-        resyncLocalState();
-
-        logsy.warn('ReconciliatoryActions Checksums Mismatch', {
+        logsy.log('ReconciliatoryActions Received', {
           ...p,
           clientId: this.connectionToMaster.client.id,
-          prevState,
           nextState,
+          prevState,
         });
-      }
 
-      logsy.groupEnd();
+        if (nextState[1] !== p.finalChecksum) {
+          // When the checksums are different then re-sync.
+          // See https://github.com/movesthatmatter/movex/issues/8
+          resyncLocalState();
+
+          logsy.warn('ReconciliatoryActions Checksums Mismatch', {
+            ...p,
+            clientId: this.connectionToMaster.client.id,
+            prevState,
+            nextState,
+          });
+        }
+
+        logsy.groupEnd();
+      } catch (error) {
+        onSyncError(error);
+      }
     };
 
     this.unsubscribersByRid[toResourceIdentifierStr(rid)] = [
       resourceObservable.onDispatched(
         ({ action, next: nextLocalCheckedState, reapplyActionToPrevState }) => {
-          this.connectionToMasterResources
+          void this.connectionToMasterResources
             .emitAction(rid, action)
             .map((response) => {
               const localizedMasterContext: MovexMasterContext = {
@@ -243,32 +280,48 @@ export class MovexResource<
               }
 
               return Ok.EMPTY;
-            });
+            })
+            .resolve()
+            .then((result) => {
+              if (result.err) {
+                resourceObservable.reportDispatchError({
+                  phase: 'master',
+                  code: result.val,
+                });
+                // The optimistic action was rejected; restore the authoritative state.
+                resyncLocalState();
+              }
+            })
+            .catch(onSyncError);
         }
       ),
       this.connectionToMasterResources.onFwdAction(rid, (p) => {
-        logsy.group('FwdAction Received', {
-          ...p,
-          clientId: this.connectionToMaster.client.id,
-        });
-
-        const result = resourceObservable.reconciliateAction(
-          p,
-          p.masterContext
-        );
-
-        if (result.err) {
-          logsy.warn('FwdAction Checksums Mismatch', {
+        try {
+          logsy.group('FwdAction Received', {
             ...p,
             clientId: this.connectionToMaster.client.id,
-            prevState: resourceObservable.getCheckedState(),
-            error: result.val,
           });
 
-          resyncLocalState();
-        }
+          const result = resourceObservable.reconciliateAction(
+            p,
+            p.masterContext
+          );
 
-        logsy.groupEnd();
+          if (result.err) {
+            logsy.warn('FwdAction Checksums Mismatch', {
+              ...p,
+              clientId: this.connectionToMaster.client.id,
+              prevState: resourceObservable.getCheckedState(),
+              error: result.val,
+            });
+
+            resyncLocalState();
+          }
+
+          logsy.groupEnd();
+        } catch (error) {
+          onSyncError(error);
+        }
       }),
       this.connectionToMasterResources.onReconciliatoryActions(
         rid,

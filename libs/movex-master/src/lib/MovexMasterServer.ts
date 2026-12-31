@@ -81,7 +81,7 @@ export class MovexMasterServer {
     TClientInfo extends MovexClientInfo
   >(clientConnection: ConnectionToClient<S, A, TResourceType, TClientInfo>) {
     // Event Handlers
-    const onEmitActionHandler = (
+    const onEmitActionHandler = async (
       payload: Parameters<
         IOEvents<S, A, TResourceType>['emitActionDispatch']
       >[0],
@@ -100,87 +100,108 @@ export class MovexMasterServer {
 
       const masterContext = createMasterContext();
 
-      masterResource
-        .applyActionAndStateTransformer(
-          rid,
-          clientConnection.client.id,
-          action,
-          masterContext
-        )
-        .map(({ nextPublic, nextPrivate, peerActions }) => {
-          if (peerActions.type === 'reconcilable') {
-            // TODO: Filter out the client id so it only received the ack
-            objectKeys(peerActions.byClientId)
-              // Take out myself
-              .filter((id) => id !== clientConnection.client.id)
-              .forEach((peerId) => {
-                if (peerActions.byClientId[peerId]) {
-                  const peerConnection =
-                    this.clientConnectionsByClientId[peerId];
+      let acknowledged = false;
+      const sendAck = (
+        result: ReturnType<IOEvents<S, A, TResourceType>['emitActionDispatch']>
+      ) => {
+        if (acknowledged) return;
+        acknowledged = true;
+        acknowledge?.(result);
+      };
+      const fail = (error: unknown) => {
+        logsy.error('Action dispatch failed', { error, rid });
+        // Do not send reducer exceptions, stack traces or private state to peers.
+        sendAck({ ok: false, err: true, val: 'ActionDispatchFailed' });
+      };
+      try {
+        const result = await masterResource
+          .applyActionAndStateTransformer(
+            rid,
+            clientConnection.client.id,
+            action,
+            masterContext
+          )
+          .resolve();
+        if (result.err) {
+          fail(result.val);
+          return;
+        }
+        const { nextPublic, nextPrivate, peerActions } = result.val;
 
-                  peerConnection.emitter.emit('onReconciliateActions', {
-                    rid,
-                    ...peerActions.byClientId[peerId],
-                    masterContext,
-                  });
+        if (peerActions.type === 'reconcilable') {
+          // TODO: Filter out the client id so it only received the ack
+          objectKeys(peerActions.byClientId)
+            // Take out myself
+            .filter((id) => id !== clientConnection.client.id)
+            .forEach((peerId) => {
+              if (peerActions.byClientId[peerId]) {
+                const peerConnection = this.clientConnectionsByClientId[peerId];
 
-                  return;
-                }
-              });
+                if (!peerConnection) return;
+                peerConnection.emitter.emit('onReconciliateActions', {
+                  rid,
+                  ...peerActions.byClientId[peerId],
+                  masterContext,
+                });
 
-            return acknowledge?.(
-              new Ok({
-                type: 'reconciliation',
-                ...peerActions.byClientId[clientConnection.client.id],
-                masterContext,
-              } as const)
-            );
+                return;
+              }
+            });
+
+          return sendAck(
+            new Ok({
+              type: 'reconciliation',
+              ...peerActions.byClientId[clientConnection.client.id],
+              masterContext,
+            } as const)
+          );
+        }
+
+        // Forwardable
+        objectKeys(peerActions.byClientId).forEach((peerId) => {
+          if (!peerActions.byClientId[peerId]) {
+            logsy.error('Inexistant Peer Connection for peerId:', {
+              peerId,
+              peerActionsByClientId: peerActions.byClientId,
+            });
+            return;
           }
 
-          // Forwardable
-          objectKeys(peerActions.byClientId).forEach((peerId) => {
-            if (!peerActions.byClientId[peerId]) {
-              logsy.error('Inexistant Peer Connection for peerId:', {
-                peerId,
-                peerActionsByClientId: peerActions.byClientId,
-              });
-              return;
-            }
+          const peerConnection = this.clientConnectionsByClientId[peerId];
 
-            const peerConnection = this.clientConnectionsByClientId[peerId];
+          // Noting to do if the connection doesn't exist
+          if (!peerConnection) {
+            return;
+          }
 
-            // Noting to do if the connection doesn't exist
-            if (!peerConnection) {
-              return;
-            }
-
-            peerConnection.emitter.emit('onFwdAction', {
-              rid,
-              ...peerActions.byClientId[peerId],
-              masterContext,
-            });
+          peerConnection.emitter.emit('onFwdAction', {
+            rid,
+            ...peerActions.byClientId[peerId],
+            masterContext,
           });
+        });
 
-          // Send the Acknowledgement
-          const nextChecksum = nextPrivate
-            ? nextPrivate.checksum
-            : nextPublic.checksum;
+        // Send the Acknowledgement
+        const nextChecksum = nextPrivate
+          ? nextPrivate.checksum
+          : nextPublic.checksum;
 
-          return acknowledge?.(
-            new Ok(
-              nextPublic.wasMasterAction
-                ? ({
-                    type: 'masterActionAck',
-                    nextCheckedAction: objectOmit(nextPublic, [
-                      'wasMasterAction',
-                    ]),
-                    masterContext,
-                  } as const)
-                : ({ type: 'ack', nextChecksum, masterContext } as const)
-            )
-          );
-        })
-        .mapErr(() => acknowledge?.(new Err('UnknownError'))); // TODO: Type this using the ResultError from Matterio
+        return sendAck(
+          new Ok(
+            nextPublic.wasMasterAction
+              ? ({
+                  type: 'masterActionAck',
+                  nextCheckedAction: objectOmit(nextPublic, [
+                    'wasMasterAction',
+                  ]),
+                  masterContext,
+                } as const)
+              : ({ type: 'ack', nextChecksum, masterContext } as const)
+          )
+        );
+      } catch (error) {
+        fail(error);
+      }
     };
 
     const onGetResourceHandler = (
@@ -206,7 +227,11 @@ export class MovexMasterServer {
             clientId: this.clientConnectionsByClientId,
           });
 
-          acknowledge?.(new Err(error));
+          acknowledge?.(
+            error === 'ReducerExecutionFailed'
+              ? { ok: false, err: true, val: error }
+              : new Err(error)
+          );
         });
     };
 
@@ -237,7 +262,11 @@ export class MovexMasterServer {
             clientId: this.clientConnectionsByClientId,
           });
 
-          acknowledge?.(new Err(error));
+          acknowledge?.(
+            error === 'ReducerExecutionFailed'
+              ? { ok: false, err: true, val: error }
+              : new Err(error)
+          );
         });
     };
 
